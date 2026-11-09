@@ -1,30 +1,58 @@
-# matmul-kernel
+# gemm-kernel
 
-## Kernel 1: Naive Implementation
-![](outputs/naive.png)
-- One thread per output element — each thread computes exactly one entry of C via a full dot product over K, using `blockIdx`/`threadIdx` to map to a unique (x, y) position in the output matrix.
-- 32x32 thread blocks tiling the M x N output, with `CEIL_DIV` sizing the grid so blocks fully cover matrices whose dimensions aren't multiples of 32 (with a bounds check to handle the overhang).
-- No shared memory / no data reuse. Every thread re-reads its row of A and column of B directly from global memory, K times each. Threads in the same block reading adjacent rows/columns don't share any of that traffic.
-- Uncoalesced-ish access on B where consecutive threads (adjacent x) read the same column pattern of B with stride N, and A access (`A[x*K+i]`) means adjacent threads (varying in x, same y) hit far-apart rows. Access patterns aren't optimized for the GPU's memory coalescing.
-- Bottleneck: memory-bound, not compute-bound and massively more global memory traffic than necessary relative to the FLOPs done, so achieved throughput is far below optimal performance.
+Progressively optimized single-precision matrix multiplication (SGEMM) kernels in CUDA, loosely following [siboehm's CUDA matmul worklog](https://siboehm.com/articles/22/CUDA-MMM). Each kernel is benchmarked and checked for correctness against a CPU reference.
+
+## Results
+
+4096 × 4096 × 4096 SGEMM on an **NVIDIA Tesla T4** (Google Colab, CUDA 13.0), averaged over 10 runs after a warm-up.
+
+| Kernel | Time (ms) | GFLOPS | Speedup vs. naive |
+|---|---|---|---|
+| 1. Naive | 2224.41 | 61.79 | 1.00x |
+| 2. Global memory coalescing | 290.22 | 473.57 | **7.66x** |
+
+![](outputs/results.png)
+
+## Running
+
+```bash
+make run          # build and run all kernels
+./sgemm 2         # run a single kernel
+make ARCH=sm_80   # build for a different GPU (default sm_75 = T4)
+```
+
+## Project structure
+
+```
+kernels/1_naive.cuh       kernel 1 + launch config
+kernels/2_coalesced.cuh   kernel 2 + launch config
+sgemm.cu                  shared harness: setup, correctness check, timing, reporting
+```
+
+Correctness: A and B are filled with random values, and 100 random entries of C are compared against a CPU dot product (PASS if max error < 1e-2). Random inputs matter here: with all-ones inputs every entry equals K, so indexing bugs would go unnoticed.
+
+## Kernel 1: Naive
+
+- One thread per output element. Each thread computes one entry of C as a full dot product over K.
+- 32×32 thread blocks tile the M×N output, with `CEIL_DIV` sizing the grid and a bounds check for dimensions that aren't multiples of 32.
+- No shared memory or data reuse: every thread reads its row of A and column of B directly from global memory.
+- **Memory access pattern:** threads in a warp differ in `threadIdx.x`, so they step down *rows* of C:
+  - `A[x*K + i]`: adjacent threads read addresses K floats apart, so the reads are **uncoalesced**
+  - `B[i*N + y]`: every thread in the warp reads the same address, which is a **broadcast** (one load for the whole warp)
+  - `C[x*N + y]`: writes are N floats apart, so they're **uncoalesced**
+- **Bottleneck:** memory-bound. Far more global memory transactions than needed for the work done.
 
 ## Kernel 2: Global Memory Coalescing
 
-- Same algorithm as Kernel 1 (one thread per C element, no shared memory). The only change is how thread IDs map to output positions.
-- Switched to a 1D block of 1024 threads and computed `row = threadIdx.x / 32`, `col = threadIdx.x % 32`. The 32 threads of a warp now share one row of C and cover 32 adjacent columns.
-- Per loop iteration, a warp now:
-  - reads **one** address of A (`A[row*K + i]`), which is broadcast to all 32 threads;
-  - reads **32 consecutive floats** of B (`B[i*N + col..col+31]`) = one 128-byte coalesced transaction;
-  - writes 32 consecutive floats of C at the end, also coalesced.
-- In Kernel 1 the warp varied along the *row* index, so every A load and C store hit 32 different rows (stride K / N), so 32 separate memory transactions where 1 would do.
-- Also added a correctness check: random inputs spot-checked against a CPU reference. All-ones inputs give the same answer even if indexing is transposed, so they can't catch mapping bugs.
-- Still memory-bound: every thread still streams its full row of A and column of B from global memory. Next step is shared memory tiling so a block loads each tile once and reuses it 32 times.
+- Same math and same number of threads (1024 per block); only the **thread-to-output mapping** changes.
+- The block becomes 1D, with `x = threadIdx.x / 32` and `y = threadIdx.x % 32`, so threads in a warp share a row and step across consecutive *columns* of C:
+  - `A[x*K + i]`: same address across the warp → **broadcast**
+  - `B[i*N + y]`: 32 consecutive floats → **coalesced** into a few wide transactions
+  - `C[x*N + y]`: contiguous writes → **coalesced**
+- **Result:** 7.66x faster than naive (61.8 → 473.6 GFLOPS), from cutting wasted memory traffic alone.
 
-| Kernel | Time (ms) | GFLOPS | vs. naive |
-|---|---|---|---|
-| 1: Naive | TODO | TODO | 1.0x |
-| 2: GMEM coalescing | TODO | TODO | TODO |
+## Next steps
 
-(in progress!)
-loosely following: https://siboehm.com/articles/22/CUDA-MMM
-
+- [ ] Kernel 3: shared memory cache-blocking
+- [ ] Add cuBLAS as a performance ceiling (% of cuBLAS)
+- [ ] Profile with Nsight Compute (memory throughput per kernel)
