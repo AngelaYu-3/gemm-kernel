@@ -1,16 +1,15 @@
 NVCC = nvcc
-NVCC_FLAGS = -O3 -std=c++17
+# T4 on Colab is sm_75; override with: make ARCH=sm_XX
+ARCH ?= sm_75
+NVCC_FLAGS = -O3 -std=c++17 -arch=$(ARCH)
 
-TARGET = sgemm_naive
-SRC = sgemm_naive.cu
+sgemm: sgemm.cu kernels/*.cuh
+	$(NVCC) $(NVCC_FLAGS) -o $@ sgemm.cu
 
-$(TARGET): $(SRC)
-	$(NVCC) $(NVCC_FLAGS) -o $(TARGET) $(SRC)
-
-run: $(TARGET)
-	./$(TARGET)
+run: sgemm
+	./sgemm
 
 clean:
-	rm -f $(TARGET)
+	rm -f sgemm
 
 .PHONY: run clean
